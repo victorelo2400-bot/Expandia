@@ -324,7 +324,7 @@
       <p>Choisis un lieu dans le GPS ou utilise « Choisir sur la carte ». Ton trajet est bleu ; celui des colis est jaune. À la poste, tu peux choisir la destination du prochain colis.</p>
       <p>Prendre un véhicule qui ne t’appartient pas ou toucher un habitant avec le blaster déclenche une poursuite dans le jeu. Les étoiles indiquent le niveau de recherche. La patrouille abandonne si tu t’éloignes d’au moins 10 cases en ligne droite, au sol. Tu peux aussi te rendre pour payer une amende réduite.</p>
       <p>À la base de l’Est, utilise F près du 4×4 ou E près de l’avion. En vol, dirige-toi avec les flèches ou ZQSD et appuie sur E au-dessus de la piste pour atterrir. Dans le 4×4 de la base ou en vol, appuie sur X (ou sur « Missile ») pour lancer un missile d’arcade dans ta direction. À l’impact, les habitants et la patrouille à moins d’une case et demie sont temporairement mis hors jeu, les autres véhicules sont immobilisés et la police est alertée. Les bâtiments ne subissent aucun dégât.</p>
-      <p id="help">Sur téléphone, maintiens une flèche pour avancer. Au clavier, clique sur la carte puis utilise ZQSD ou les flèches. E : agir · F : voiture · X : blaster ou missile · A/R : caméra · P : téléphone · I : inventaire. Achète ton vélo ou ta moto devant la Boutique de vélos à Paris. Hélicoptère à l’aérodrome, véhicules nautiques à la capitainerie de Paris. En voiture, tu roules à droite : attends le vert aux feux. Pour courir, rejoins le départ du circuit en voiture.</p>
+      <p id="help">À pied, maintiens une flèche ou une touche ZQSD pour marcher librement. Au clavier, clique d’abord sur la carte : deux directions à la fois te font marcher en diagonale. E : agir · F : voiture · X : blaster ou missile · A/R : caméra · P : téléphone · I : inventaire. Achète ton vélo ou ta moto devant la Boutique de vélos à Paris. Hélicoptère à l’aérodrome, véhicules nautiques à la capitainerie de Paris. En voiture, tu roules à droite : attends le vert aux feux. Pour courir, rejoins le départ du circuit en voiture.</p>
     </details>
     <p id="properties" class="note" hidden></p>
     <details>
@@ -1287,13 +1287,28 @@
     terrain.width=map.width;terrain.height=map.height;
     const ground=terrain.getContext('2d');
     let camera=0, follow=true, wide=false, terrainKey='', highlightedPlace='', waypoint=null, choosingPoint=false, groundFromScreen=null;
-    let avatarFacing=[0,1], step=null, routeKey='', cachedRoute=null;
+    let avatarFacing=[0,1], walkPose=null, routeKey='', cachedRoute=null;
     const landmark=get('landmark');
     const placesInOrder=Object.entries(places).sort((a,b)=>a[1].name.localeCompare(b[1].name,'fr'));
     const inParis=()=>state.region==='paris';
     const currentPlace=()=>inParis()?placeAt.get(`${state.x},${state.y}`):regionPlaceAt.get(`${state.region}:${state.x},${state.y}`);
     const currentBounds=()=>regionBounds(state.region);
     const currentWater=(x,z)=>inParis()?pond.has(`${x},${z}`):waterInRegion(state.region,x,z);
+    const onFoot=()=>!railTrip&&!worldTrip&&!state.driving&&!state.flying&&!state.extra;
+    function activeWalkPose() {
+      return onFoot()&&walkPose?.region===state.region&&walkPose.room===state.room&&
+        walkPose.cellX===(state.room?.x??state.x)&&walkPose.cellZ===(state.room?.z??state.y)?walkPose:null;
+    }
+    function streetStand(x,z) {
+      const left=Math.floor(x), top=Math.floor(z);
+      let stand=0;
+      for(let j=top;j<=top+1;j++) for(let i=left;i<=left+1;i++) {
+        const address=`${i},${j}`;
+        const id=inParis()?placeAt.get(address):regionPlaceAt.get(`${state.region}:${address}`);
+        if(places[id]?.model) stand+=.64*(1-Math.abs(x-i))*(1-Math.abs(z-j));
+      }
+      return stand;
+    }
     function refreshLandmarks() {
       const phone=get('phone-destination'), local=placesInOrder.filter(([,p])=>regionOf(p)===state.region);
       landmark.replaceChildren(new Option('Aucun repère',''));
@@ -1329,7 +1344,10 @@
       if(jobTasks[id]&&taskStations.slice(0,2).some(station=>station.x===x&&station.z===z)) return true;
       return !!orderJob(id)&&tables.some(table=>table.x===x&&table.z===z);
     }
-    const distanceTo=(x,z)=>Math.hypot(x-state.x,z-state.y);
+    const distanceTo=(x,z)=>{
+      const pose=state.room?null:activeWalkPose();
+      return Math.hypot(x-(pose?.x??state.x),z-(pose?.z??state.y));
+    };
     function nearbyResident(seconds=elapsed(),range=1.15) {
       let nearest;
       for(const resident of residents) {
@@ -1576,13 +1594,12 @@
       const [areaWidth,areaHeight]=currentBounds(), season=seasonAt(state.minutes);
       const room=state.room, roomId=room?currentPlace():null, cols=room?roomWidth:areaWidth, rows=room?roomHeight:areaHeight;
       const close=follow&&!room;
-      const motion=step&&!reduceMotion.matches?Math.min(1,(performance.now()-step.at)/165):1;
-      const trail=(1-motion)**2, stride=motion<1?Math.sin(motion*Math.PI):0;
-      const offsetX=(step?.dx??0)*trail, offsetZ=(step?.dz??0)*trail;
-      // Ease the camera with the player, and bias it inward at the edges of town.
+      const pose=activeWalkPose(), footX=pose?.x??room?.x??state.x, footZ=pose?.z??room?.z??state.y;
+      const stride=pose?.moving&&!reduceMotion.matches?Math.sin(pose.phase):0;
+      // Follow the continuous position, and keep the city in view at the boundaries.
       const trainZ=room?null:railPose();
-      const centerX=close?Math.max(1.7,Math.min(cols-2.7,railTrip?railX:state.x-offsetX)):(cols-1)/2;
-      const centerZ=close?Math.max(1.7,Math.min(rows-2.7,railTrip?trainZ:state.y-offsetZ)):(rows-1)/2;
+      const centerX=close?Math.max(1.7,Math.min(cols-2.7,railTrip?railX:footX)):(cols-1)/2;
+      const centerZ=close?Math.max(1.7,Math.min(rows-2.7,railTrip?trainZ:footZ)):(rows-1)/2;
       // Project world-space (x, height, z) into the elevated camera's view.
       function point([x,y,z]) {
         x-=centerX;z-=centerZ;
@@ -2157,10 +2174,10 @@
       walking.forEach(({x,z,dx,dz,color},i)=>person(x,z,color,i%2===0?'#c79372':'#a66e55',dx,dz,reduceMotion.matches?0:Math.sin(seconds*11+i)*.65));
       const officer=!room&&inParis()&&!isDown(beat)&&(state.police??position(beat,seconds));
       if(officer) person(officer.x,officer.z,'#4474ad','#bf937e',officer.dx??0,officer.dz??1);
-      const stand=!room&&!state.driving&&!state.flying&&places[currentPlace()]?.model ? .64 : 0;
-      const avatarX=(room?.x??state.x)+s*stand-offsetX;
-      const avatarZ=(room?.z??state.y)+c*stand-offsetZ;
-      if(!railTrip&&!state.driving&&!state.flying&&!state.extra) character(avatarX,avatarZ,...avatarFacing,stride*(step?.side??1),outfits[state.outfit],'#e3a37e',true);
+      if(!railTrip&&!state.driving&&!state.flying&&!state.extra) {
+        const stand=room?0:streetStand(footX,footZ);
+        character(footX+s*stand,footZ+c*stand,...avatarFacing,stride,outfits[state.outfit],'#e3a37e',true);
+      }
       for(const {vertices,color,facade,decals} of faces.sort((a,b)=>a.depth-b.depth)) {
         polygon(vertices,color);
         decals?.forEach(mark=>polygon(mark.vertices,mark.color));
@@ -2427,7 +2444,7 @@
         delete state.cityCars[region];
       }
       state.driving=false;state.region=region;state.x=place.x;state.y=place.y;
-      state.room=null;step=null;waypoint=null;highlightedPlace='';terrainKey='';
+      state.room=null;walkPose=null;waypoint=null;highlightedPlace='';terrainKey='';
       advance(minutes);refreshLandmarks();setChoosing(false);setFollow(true);
       message.textContent=`Tu es arrivé à ${regions[state.region].name} : ${place.name}.`;
       save();
@@ -2469,7 +2486,7 @@
       if(!from) return;
       const to=railStops.find(id=>id!==from);
       const trip=railTrip={from,to,start:performance.now()};
-      state.room=null;step=null;render();map.focus();
+      state.room=null;walkPose=null;render();map.focus();
       message.textContent=`Tu montes à bord. Prochain arrêt : ${places[to].name}.`;
       window.setTimeout(()=>{
         if(railTrip!==trip) return;
@@ -2504,7 +2521,7 @@
     get('shuttle-go').addEventListener('click',()=>{
       const from=shuttleHere(), target=get('shuttle-stop').value;
       if(!from||target===from||!localShuttleStops().includes(target)) return;
-      const place=places[target];state.x=place.x;state.y=place.y;state.room=null;step=null;
+      const place=places[target];state.x=place.x;state.y=place.y;state.room=null;walkPose=null;
       advance(15);setFollow(true);message.textContent=`${inParis()?'Le bus':'Le métro'} te dépose : ${place.name}.`;
       save();map.focus();
     });
@@ -2739,7 +2756,7 @@
       const station=policeStations.reduce((best,id)=>distanceTo(places[id].x,places[id].y)<distanceTo(places[best].x,places[best].y)?id:best);
       state.money-=fine;state.police=null;
       if(state.car&&state.car.source!==null) state.car=null;
-      race=null;state.driving=false;state.x=places[station].x;state.y=places[station].y;step=null;
+      race=null;state.driving=false;state.x=places[station].x;state.y=places[station].y;walkPose=null;
       advance(25);
       message.textContent=surrender?`Tu t’es rendu. Amende : ${fine} €. Tu peux repartir du poste.`:
         `La patrouille t’a intercepté. Amende : ${fine} €. Tu peux repartir du poste.`;
@@ -2883,7 +2900,7 @@
       if(!entry||!carAtBay(entry)||localGarageCars().length>=garageLimit) return;
       const car=ownedCarData(state.car);
       (state.garages[state.region]??=[]).push(car);
-      state.car=null;state.driving=false;race=null;step=null;
+      state.car=null;state.driving=false;race=null;walkPose=null;
       message.textContent=`${vehicleModels[car.kind].name} rangée dans le garage.`;save();map.focus();
     });
     get('garage-take').addEventListener('click',()=>{
@@ -2892,7 +2909,7 @@
       const returned=state.car?.source===null?[ownedCarData(state.car)]:[];
       const [car]=cars.splice(i,1,...returned), [x,z]=entry.bay;
       state.car={...car,x,z,source:null,alongX:true,heading:1};
-      state.driving=false;race=null;step=null;
+      state.driving=false;race=null;walkPose=null;
       const next=state.room?'Sors du garage, puis appuie sur F pour monter.':'Approche-toi de la place jaune et appuie sur F pour monter.';
       message.textContent=`${returned.length?'Tu as rangé ton ancienne voiture. ':''}Ta ${vehicleModels[car.kind].name.toLowerCase()} t’attend devant le garage. ${next}`;
       save();map.focus();
@@ -3261,7 +3278,7 @@
       if(state.money<price) {message.textContent=`Il te faut ${price} € pour cet achat. Les livraisons de la poste rapportent de l’argent.`;return;}
       if(price) {state.money-=price;state.ownedRides[kind]=true;}
       if(depot.launch) [state.x,state.y]=depot.launch;
-      state.extra={kind,dived:false,alongX:false};step=null;
+      state.extra={kind,dived:false,alongX:false};walkPose=null;
       if(choosingPoint) setChoosing(false);
       extraMessage(`${price?`Achat confirmé : ${price} €. `:''}${spec.name} : pilote avec les flèches ou ZQSD. E pour descendre ou atterrir.`);
     }
@@ -3391,14 +3408,62 @@
       message.textContent=`Employé recruté pour ${price} €. ${businessStatus(id)}.`;
       save();
     }
-    function animateStep(dx,dz) {
-      avatarFacing=[dx,dz];
-      step={dx,dz,at:performance.now(),side:-(step?.side??-1)};
+    const walkKeys=new Map(), walkFootprint=[[0,0],[.12,0],[-.12,0],[0,.12],[0,-.12]];
+    let lastWalkFrame=null, heldWalk=null, tapWalk=null;
+    function orient(dx,dz) {
+      for(let view=0;view<camera;view++) [dx,dz]=[dz,-dx];
+      return [dx,dz];
+    }
+    function walkFrame(now) {
+      const dt=lastWalkFrame===null?0:Math.min(.04,(now-lastWalkFrame)/1000);
+      lastWalkFrame=now;
+      if(!onFoot()) {walkPose=null;return false;}
+      if(tapWalk&&now>=tapWalk.until) tapWalk=null;
+      const active=new Set(walkKeys.values());
+      if(heldWalk) active.add(heldWalk);
+      if(tapWalk) active.add(tapWalk.direction);
+      const [dx,dz]=orient(Number(active.has('right'))-Number(active.has('left')),Number(active.has('down'))-Number(active.has('up')));
+      const pose=activeWalkPose();
+      if(!dt||(!dx&&!dz)) {
+        if(!pose?.moving) return false;
+        pose.moving=false;
+        return true;
+      }
+      const room=state.room, [cols,rows]=room?[roomWidth,roomHeight]:currentBounds();
+      const roomId=room?currentPlace():null;
+      const cellX=room?.x??state.x, cellZ=room?.z??state.y;
+      let x=pose?.x??cellX, z=pose?.z??cellZ;
+      const allowed=(px,pz)=>walkFootprint.every(([ox,oz])=>{
+        const i=Math.round(px+ox), j=Math.round(pz+oz);
+        return i>=0&&i<cols&&j>=0&&j<rows&&!(room?roomBlocked(i,j,roomId):currentWater(i,j));
+      });
+      const length=Math.hypot(dx,dz), speed=(room?3.5:4.7)*dt/length;
+      const nextX=x+dx*speed, nextZ=z+dz*speed;
+      if(allowed(nextX,z)) x=nextX;
+      if(allowed(x,nextZ)) z=nextZ;
+      const travelled=Math.hypot(x-(pose?.x??cellX),z-(pose?.z??cellZ));
+      if(travelled) avatarFacing=[dx/length,dz/length];
+      const i=Math.round(x), j=Math.round(z), crossed=i!==cellX||j!==cellZ;
+      // Jobs, entrances, GPS and saved games still use whole map addresses.
+      if(crossed) {
+        if(room) state.room={x:i,z:j};
+        else {state.x=i;state.y=j;}
+      }
+      walkPose={x,z,cellX:i,cellZ:j,room:state.room,region:state.region,phase:(pose?.phase??0)+travelled*7,moving:travelled>0};
+      if(crossed) {
+        if(!room) {
+          advance(5);
+          const place=places[currentPlace()];
+          message.textContent=place?`Tu arrives à cet endroit : ${place.name}.`:'';
+          escapePolice();
+        }
+        save();
+      }
+      return walkPose.moving||!!pose?.moving;
     }
     function move(direction) {
-      if(railTrip||worldTrip) return;
-      let [dx,dy]=directions[direction];
-      for(let view=0;view<camera;view++) [dx,dy]=[dy,-dx];
+      if(railTrip||worldTrip||onFoot()) return;
+      const [dx,dy]=orient(...directions[direction]);
       if(state.extra) {moveExtra(dx,dy);return;}
       if(state.flying) {
         const x=state.x+dx,z=state.y+dy;
@@ -3406,13 +3471,8 @@
         state.x=x;state.y=z;state.plane={x,z,alongX:dx!==0,heading:Math.sign(dx||dy)};
         advance(2);message.textContent=runwayAt(x,z)?'Tu survoles la piste. Appuie sur E pour atterrir.':'';save();return;
       }
-      if(state.room) {
-        const x=state.room.x+dx,z=state.room.z+dy;
-        if(!integer(x,0,roomWidth-1)||!integer(z,0,roomHeight-1)||roomBlocked(x,z,currentPlace())) return;
-        state.room={x,z};animateStep(dx,dy);save();return;
-      }
       const x=state.x+dx,y=state.y+dy, [cols,rows]=currentBounds();
-      if(!integer(x,0,cols-1)||!integer(y,0,rows-1)||currentWater(x,y)||(state.driving&&!drivableRoad(state.region,x,y))) {
+      if(!integer(x,0,cols-1)||!integer(y,0,rows-1)||currentWater(x,y)||!drivableRoad(state.region,x,y)) {
         message.textContent='Tu ne peux pas passer par là.';return;
       }
       const light=state.driving&&inParis()&&trafficLight(x,y,dx!==0);
@@ -3424,14 +3484,8 @@
         drawScene();return;
       }
       state.x=x;state.y=y;
-      if(state.driving) {
-        state.car.x=x;state.car.z=y;state.car.alongX=dx!==0;state.car.heading=Math.sign(dx||dy);
-        advance(2);message.textContent='Tu roules dans les rues de la ville.';escapePolice();checkRace();save();return;
-      }
-      animateStep(dx,dy);advance(5);
-      const place=places[currentPlace()];
-      message.textContent=place?`Tu arrives à cet endroit : ${place.name}.`:'';
-      escapePolice();save();
+      state.car.x=x;state.car.z=y;state.car.alongX=dx!==0;state.car.heading=Math.sign(dx||dy);
+      advance(2);message.textContent='Tu roules dans les rues de la ville.';escapePolice();checkRace();save();
     }
     function buy(cost,label,minutes=15) {
       if(state.money<cost) return 'Tu n’as pas assez d’argent. La poste propose des livraisons rémunérées.';
@@ -3456,7 +3510,7 @@
       if(takingTraffic&&baseTruckNear()) {
         if(state.car?.source===null) {message.textContent='Range ta voiture au garage avant de prendre un autre véhicule.';return;}
         const {x,z,alongX,heading,source}=baseTruck;state.car={x,z,alongX,heading,source};
-        state.x=x;state.y=z;state.driving=true;step=null;
+        state.x=x;state.y=z;state.driving=true;walkPose=null;
         alertPolice();state.police.level=Math.max(2,state.police.level);
         message.textContent='4×4 de la base pris : une patrouille a été alertée.';save();return;
       }
@@ -3467,7 +3521,7 @@
         state.car={x:Math.round(target.x),z:Math.round(target.z),source:target.source,alongX:Math.abs(target.dx)>.5,heading:Math.sign(target.dx||target.dz)};
         message.textContent=`Véhicule pris : ${vehicleModels[vehicleSpec(state.car).kind].name}. Une patrouille a été alertée.`;
       } else message.textContent='Tu montes dans ta voiture. Suis les routes pour te déplacer.';
-      step=null;state.driving=true;state.x=state.car.x;state.y=state.car.z;
+      walkPose=null;state.driving=true;state.x=state.car.x;state.y=state.car.z;
       if(takingTraffic) alertPolice();
       save();
     }
@@ -3536,11 +3590,11 @@
     function toggleFlight() {
       if(state.flying) {
         if(!runwayAt(state.x,state.y)) {message.textContent='Pour te poser, reviens au-dessus de la piste de la base à l’est.';return;}
-        state.flying=false;step=null;advance(3);message.textContent='Avion posé. Tu peux reprendre l’exploration à pied.';save();return;
+        state.flying=false;walkPose=null;advance(3);message.textContent='Avion posé. Tu peux reprendre l’exploration à pied.';save();return;
       }
       if(!planeNear()) return;
       if(isDown(factoryPlane)) {message.textContent='L’avion est temporairement immobilisé.';return;}
-      state.flying=true;step=null;alertPolice();state.police.level=Math.max(2,state.police.level);
+      state.flying=true;walkPose=null;alertPolice();state.police.level=Math.max(2,state.police.level);
       if(choosingPoint) setChoosing(false);
       setFollow(true,true);advance(3);message.textContent='Avion pris ! Utilise les flèches pour survoler la ville, puis E au-dessus de la piste pour atterrir.';save();
     }
@@ -3560,7 +3614,7 @@
       if(state.driving) {message.textContent='Appuie sur F pour descendre de la voiture.';return;}
       const id=currentPlace(), place=places[id];
       if(state.room) {
-        if(roomExit()) {state.room=null;step=null;message.textContent=`Tu sors de ce bâtiment : ${place.name}.`;save();return;}
+        if(roomExit()) {state.room=null;walkPose=null;message.textContent=`Tu sors de ce bâtiment : ${place.name}.`;save();return;}
         const unavailable=activeTableShift(id)||activeTaskShift(id)?shiftUnavailable():'';
         if(unavailable&&id!==state.parcel) {message.textContent=unavailable;return;}
         const shift=activeTableShift(id), task=activeTaskShift(id);
@@ -3597,7 +3651,7 @@
           message.textContent=`Tu as ramassé ${drop.value} €.`;save();return;
         }
         if(place?.model) {
-          state.room={...roomDoor};step=null;if(choosingPoint) setChoosing(false);
+          state.room={...roomDoor};walkPose=null;if(choosingPoint) setChoosing(false);
           message.textContent=`Bienvenue ! Avance jusqu’au comptoir : ${place.name}.`;save();return;
         }
         if(!id) {
@@ -3689,28 +3743,40 @@
     let heldPointer=null, holdDelay=0, holdRepeat=0;
     function stopHolding(event) {
       if(event?.pointerId!==undefined&&event.pointerId!==heldPointer) return;
-      clearTimeout(holdDelay);clearInterval(holdRepeat);heldPointer=null;
+      clearTimeout(holdDelay);clearInterval(holdRepeat);heldPointer=null;heldWalk=null;
+    }
+    function clearMovement() {
+      stopHolding();walkKeys.clear();tapWalk=null;lastWalkFrame=null;
     }
     for(const button of document.querySelectorAll('[data-direction]')) {
-      const go=()=>move(button.dataset.direction);
-      let touchAt=-Infinity;
+      const direction=button.dataset.direction, go=()=>move(direction);
+      let pointerAt=-Infinity;
       button.addEventListener('pointerdown',event=>{
-        if(event.pointerType==='mouse'||heldPointer!==null||!event.isPrimary) return;
+        const walking=onFoot();
+        if(event.button!==0||heldPointer!==null||!event.isPrimary||(!walking&&event.pointerType==='mouse')) return;
         event.preventDefault();
-        heldPointer=event.pointerId;touchAt=performance.now();
+        heldPointer=event.pointerId;pointerAt=performance.now();
         button.setPointerCapture(event.pointerId);
+        if(walking) {heldWalk=direction;return;}
         go();holdDelay=setTimeout(()=>{go();holdRepeat=setInterval(go,driveInterval());},260);
       });
       for(const type of ['pointerup','pointercancel','lostpointercapture']) button.addEventListener(type,event=>{
-        if(event.pointerId===heldPointer) touchAt=performance.now();
+        if(event.pointerId===heldPointer) {
+          const now=performance.now();
+          if(type==='pointerup'&&heldWalk&&onFoot()&&now-pointerAt<90) tapWalk={direction,until:pointerAt+90};
+          pointerAt=now;
+        }
         stopHolding(event);
       });
       button.addEventListener('click',event=>{
-        if(event.detail===0||event.pointerType==='mouse'||(!event.pointerType&&performance.now()-touchAt>500)) go();
+        if(event.detail!==0&&performance.now()-pointerAt<500) return;
+        if(onFoot()) tapWalk={direction,until:performance.now()+120};
+        else go();
       });
     }
-    window.addEventListener('blur',stopHolding);
-    document.addEventListener('visibilitychange',()=>{if(document.hidden) stopHolding();});
+    window.addEventListener('blur',clearMovement);
+    map.addEventListener('blur',()=>walkKeys.clear());
+    document.addEventListener('visibilitychange',()=>{if(document.hidden) clearMovement();});
     get('route-toggle').addEventListener('click',()=>{state.routeOn=!state.routeOn;save();});
     for(const button of document.querySelectorAll('[data-outfit]')) button.addEventListener('click',()=>{
       state.outfit=button.dataset.outfit;save();
@@ -3728,6 +3794,8 @@
       const button=event.key.length===1?event.key.toLowerCase():event.key;
       if(Object.hasOwn(keyboard,button)) {
         event.preventDefault();
+        if(onFoot()) {walkKeys.set(button,keyboard[button]);return;}
+        walkKeys.clear();
         const now=performance.now();
         if(!event.repeat||now-lastKeyStep>=driveInterval()) {lastKeyStep=now;move(keyboard[button]);}
         return;
@@ -3739,6 +3807,7 @@
       if(button==='p') {event.preventDefault();togglePhone();}
       if(button==='a'||button==='r') {event.preventDefault();turnCamera(button==='a'?-1:1);}
     });
+    window.addEventListener('keyup',event=>walkKeys.delete(event.key.length===1?event.key.toLowerCase():event.key));
     get('save-game').addEventListener('click',()=>{
       save();
       get('save-status').textContent=storageAvailable
@@ -3752,7 +3821,7 @@
       extraRace=null;pendingPurchase=null;
       hoursKey='';managementKey='';lotOptionsKey='';lastStock='';
       get('city-business').replaceChildren();get('city-chain').value='';
-      state=fresh();step=null;avatarFacing=[0,1];downUntil.clear();drops.length=0;lastShot=-Infinity;
+      state=fresh();walkPose=null;avatarFacing=[0,1];downUntil.clear();drops.length=0;lastShot=-Infinity;
       trafficClock=null;impacts.length=0;missile=null;race=null;railTrip=null;railParkedAt='station';
       worldTrip=null;waypoint=null;highlightedPlace='';refreshLandmarks();get('parcel-stop').value='';setChoosing(false);
       message.textContent='Bienvenue dans ta nouvelle journée !';save();
@@ -3764,16 +3833,17 @@
     function animate(now) {
       requestAnimationFrame(animate);
       if(document.hidden) return;
+      const walking=walkFrame(now);
       drawJourney();
       if(extraRace&&now-lastInteraction>=85) {
         checkExtraRace();renderExtra();
         if(reduceMotion.matches) lastInteraction=now;
       }
       if(reduceMotion.matches) {
-        if(state.driving&&now-lastFrame>=350) {lastFrame=now;drawScene(elapsed());if(race) renderRace();}
+        if(walking||(state.driving&&now-lastFrame>=350)) {lastFrame=now;drawScene(elapsed());if(race) renderRace();}
         return;
       }
-      const moving=railTrip||(step&&now-step.at<175);
+      const moving=railTrip||walking;
       if(now-lastFrame>=(moving?15:80)) {lastFrame=now;drawScene(elapsed());}
       if(now-lastInteraction>=85) {lastInteraction=now;renderInteraction(elapsed());if(race) renderRace();}
     }
